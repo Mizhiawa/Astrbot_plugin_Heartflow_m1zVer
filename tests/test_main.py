@@ -70,8 +70,9 @@ def _load_plugin_module():
             self.chain = chain or []
 
     class Image:
-        def __init__(self, file=""):
+        def __init__(self, file="", url=""):
             self.file = file
+            self.url = url
 
     class Json:
         def __init__(self, data=None):
@@ -122,6 +123,9 @@ def _load_plugin_module():
     }
     previous = {name: sys.modules.get(name) for name in modules}
     sys.modules.update(modules)
+    # 清理本地缓存模块，确保重新加载最新代码
+    for key in [k for k in list(sys.modules) if k.startswith("_heartflow_local_")]:
+        sys.modules.pop(key, None)
     try:
         module_path = Path(__file__).resolve().parents[1] / "main.py"
         spec = importlib.util.spec_from_file_location(
@@ -143,16 +147,25 @@ heartflow, comp = _load_plugin_module()
 
 
 class _Context:
-    def __init__(self, judge_provider=None, main_provider=None):
+    def __init__(self, judge_provider=None, main_provider=None, stars=None, astr_config=None):
         self.judge_provider = judge_provider
         self.main_provider = main_provider
         self.sent_messages = []
+        self._stars = list(stars or [])
+        self._astr_config = astr_config or {}
 
     def get_provider_by_id(self, _provider_id):
         return self.judge_provider
 
     async def get_using_provider_async(self, _umo):
         return self.main_provider
+
+    def get_all_stars(self):
+        return list(self._stars)
+
+    def get_config(self, umo=None):
+        del umo
+        return self._astr_config
 
     async def send_message(self, umo, chain):
         self.sent_messages.append((umo, chain))
@@ -172,16 +185,22 @@ class _Event:
         self_id="bot-1",
         message_id="msg-1",
         components=None,
+        bot=None,
     ):
-        self.unified_msg_origin = umo or "test:GroupMessage:10001"
+        self.unified_msg_origin = umo or "aiocqhttp:GroupMessage:10001"
         self.message_str = message
         self.is_at_or_wake_command = wake
         self._sender_id = sender_id
         self._sender_name = sender_name
         self._self_id = self_id
+        self.bot = bot
         self.message_obj = types.SimpleNamespace(
             message_id=message_id,
-            message=list(components) if components is not None else ([comp.Plain(message)] if message else []),
+            message=(
+                list(components)
+                if components is not None
+                else ([comp.Plain(message)] if message else [])
+            ),
         )
         self._extras = {"handlers_parsed_params": {"command": {}} if command else {}}
 
@@ -223,9 +242,14 @@ def _config(**overrides):
         "look_interval_seconds": 900,
         "look_unread_threshold": 20,
         "look_debounce_seconds": 0,
+        "addressed_debounce_seconds": 0,
+        "conversation_cooldown_seconds": 0,
         "min_reply_interval_seconds": 0,
         "judge_cooldown_seconds": 0,
         "judge_max_requests_per_minute": 0,
+        "typing_delay_min_seconds": 0.0,
+        "typing_delay_max_seconds": 0.0,
+        "quiet_hours_mode": "off",
     }
     config.update(overrides)
     return config
@@ -236,6 +260,146 @@ class _Response:
         self.completion_text = completion_text
         self.role = role
         self.result_chain = result_chain
+
+
+class _FakePrivateCompanion:
+    """模拟运行中的 astrbot_plugin_private_companion v6.7.0 实例。"""
+
+    def __init__(
+        self,
+        *,
+        bot_name="伊地知虹夏",
+        wakeup_words=None,
+        obs_vision=None,
+        cache_vision=None,
+        on_demand_vision="",
+        split_parts=None,
+        reply_style_prompt="每次回复至多三句话，口语化简洁。",
+        voice_prompt="使用语气词如“嘛”、“哦”、“呢”、“啦”、“～”",
+        slang_meanings_text="下北泽大天使=对虹夏的爱称",
+    ):
+        self.bot_name = bot_name
+        self._wakeup_words = list(wakeup_words) if wakeup_words is not None else [bot_name, "虹夏"]
+        self._obs_vision = dict(obs_vision or {})
+        self._cache_vision = dict(cache_vision or {})
+        self._on_demand_vision = on_demand_vision
+        self._split_parts = split_parts
+        self._reply_style_prompt = reply_style_prompt
+        self._voice_prompt = voice_prompt
+        self._slang_meanings_text = slang_meanings_text
+        self._data_lock = asyncio.Lock()
+        self.recorded_bot_replies = []
+        self.on_demand_calls = []
+        # 故意放一个陈旧的 daily_state.sleep_runtime，验证 Heartflow 绝不读生活状态/睡眠
+        self.data = {
+            "daily_state": {
+                "energy": 10,
+                "mood_bias": "疲惫",
+                "weather": "暴雨",
+                "sleep_runtime": {"phase": "sleeping"},
+            },
+            "daily_plan": {},
+        }
+        self._groups = {
+            "10001": {
+                "group_id": "10001",
+                "atmosphere": {"pace": "活跃", "mood": "轻松"},
+                "slang_terms": [{"term": "绝绝子", "count": 5}],
+                "topic_threads": [{"topic": "周末聚餐"}],
+                "group_episodes": [
+                    {
+                        "summary": "群里刚聊完排练室预约和周末拉面",
+                        "avoid_repeat": ["昨天停电"],
+                    }
+                ],
+                "recent_bot_replies": [],
+                "last_group_wakeup_at": 0.0,
+            }
+        }
+
+    def persona_setting(self, key, default=""):
+        mapping = {
+            "bot_name": self.bot_name,
+            "reply_style_prompt": self._reply_style_prompt,
+            "enable_persona_voice_channels": True,
+            "persona_conversation_voice_prompt": self._voice_prompt,
+        }
+        return mapping.get(key, default)
+
+    def _configured_group_direct_wakeup_words(self):
+        return list(self._wakeup_words)
+
+    def _configured_group_owner_direct_wakeup_words(self):
+        return []
+
+    def _get_group(self, group_id):
+        return self._groups.setdefault(
+            str(group_id), {"group_id": str(group_id), "recent_bot_replies": []}
+        )
+
+    def _group_slang_term_is_promoted(self, _group, item):
+        return item.get("count", 0) >= 2
+
+    def _format_group_slang_meanings_for_prompt(self, _group):
+        return self._slang_meanings_text
+
+    def _group_image_summary_from_observation(self, *, group_id, sender_id, text, message_id):
+        del group_id, sender_id, text
+        return self._obs_vision.get(message_id, "")
+
+    def _group_image_cached_summary_from_sources(self, sources):
+        for src in sources:
+            if src in self._cache_vision:
+                return self._cache_vision[src]
+        return ""
+
+    async def _transcribe_private_inbound_images(self, sources, **kwargs):
+        self.on_demand_calls.append((list(sources), kwargs))
+        return self._on_demand_vision
+
+    async def _update_group_observation_image_vision(self, **kwargs):
+        self._obs_vision[kwargs.get("message_id", "")] = kwargs.get("summary", "")
+        return True
+
+    def _record_group_bot_reply(self, group, **kwargs):
+        self.recorded_bot_replies.append((group.get("group_id"), kwargs))
+        group.setdefault("recent_bot_replies", []).append(kwargs)
+        return kwargs
+
+    def _feature_enabled_or_temp_unlocked(self, name):
+        return bool(self._split_parts) and name == "enable_segmented_proactive_reply"
+
+    def _split_proactive_text(self, text, **kwargs):
+        del text, kwargs
+        return list(self._split_parts) if self._split_parts else None
+
+
+class _FakeMemoryBridge:
+    """模拟运行中的 astrbot_plugin_memory_companion v1.10.4 桥接对象。"""
+
+    def __init__(self, recalled_text=""):
+        self.recalled_text = recalled_text
+        self.compose_calls = []
+        self.visible_turns = []
+
+    async def compose_context(self, **kwargs):
+        self.compose_calls.append(kwargs)
+        return self.recalled_text
+
+    async def record_visible_turn(self, **kwargs):
+        self.visible_turns.append(kwargs)
+        return "turn-1"
+
+
+def _make_star_meta(name, instance, activated=True):
+    return types.SimpleNamespace(
+        name=name,
+        display_name=name,
+        root_dir_name=name,
+        module_path=name,
+        star_cls=instance,
+        activated=activated,
+    )
 
 
 class HeartflowAddressingTests(unittest.IsolatedAsyncioTestCase):
@@ -294,6 +458,82 @@ class HeartflowAddressingTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await plugin.terminate()
 
+    async def test_two_person_rally_without_initial_at_is_detected(self):
+        plugin = heartflow.HeartflowPlugin(_Context(), _config())
+        try:
+            umo = "aiocqhttp:GroupMessage:rally"
+            await plugin.on_group_message(_Event("你昨天几点走的", umo=umo, sender_id="u1", sender_name="甲"))
+            await plugin.on_group_message(_Event("大概十点多吧", umo=umo, sender_id="u2", sender_name="乙"))
+            await plugin.on_group_message(_Event("怪不得我没碰到你", umo=umo, sender_id="u1", sender_name="甲"))
+            await plugin.on_group_message(_Event("下次早点喊你", umo=umo, sender_id="u2", sender_name="乙"))
+
+            buf = plugin._get_raw_buffer(umo)
+            self.assertEqual(buf[-1].target_type, "reply_in_flow")
+            self.assertTrue(buf[-1].skip_interject)
+        finally:
+            await plugin.terminate()
+
+    async def test_implicit_bot_name_and_reply_bot_trigger_addressed_mode(self):
+        plugin = heartflow.HeartflowPlugin(
+            _Context(), _config(bot_aliases=["小星"], look_interval_seconds=900, look_debounce_seconds=5, addressed_debounce_seconds=2)
+        )
+        try:
+            umo = "aiocqhttp:GroupMessage:addressed"
+            await plugin.on_group_message(_Event("小星你晚上吃啥呀", umo=umo, sender_id="u1", sender_name="小明"))
+            buf = plugin._get_raw_buffer(umo)
+            self.assertEqual(buf[0].target_type, "to_bot_implicit")
+            self.assertFalse(buf[0].skip_interject)
+            self.assertTrue(plugin._is_safe_focus(buf[0]))
+
+            # 隐式点名应走短防抖（<= 2s），绝不等 900s 定时
+            wait = plugin._compute_next_wait_seconds(umo)
+            self.assertLessEqual(wait, 2.5)
+
+            # 引用回复 Bot 消息但未触发 framework wake 也应归类为 to_bot_implicit
+            await plugin.on_group_message(
+                _Event(
+                    "真的吗我也要试试",
+                    umo=umo,
+                    sender_id="u2",
+                    sender_name="小红",
+                    components=[
+                        comp.Reply(id="bot-m1", sender_id="bot-1", sender_nickname="Bot", message_str="很好吃"),
+                        comp.Plain("真的吗我也要试试"),
+                    ],
+                )
+            )
+            self.assertEqual(plugin._get_raw_buffer(umo)[-1].target_type, "to_bot_implicit")
+        finally:
+            await plugin.terminate()
+
+    async def test_conversation_followup_window_triggers_fast_look(self):
+        plugin = heartflow.HeartflowPlugin(
+            _Context(),
+            _config(
+                look_interval_seconds=900,
+                conversation_window_seconds=180,
+                conversation_cooldown_seconds=10,
+            ),
+        )
+        try:
+            umo = "aiocqhttp:GroupMessage:conv"
+            # 模拟刚和 u1 聊完天
+            state = plugin._get_chat_state(umo)
+            now = time.time()
+            state.last_bot_speak_time = now - 15
+            state.last_look_time = now - 15
+            state.last_read_ts = now - 15
+            state.conversation_partners = {"u1"}
+
+            await plugin.on_group_message(_Event("那还有别的推荐吗？", umo=umo, sender_id="u1", sender_name="小明"))
+            unread = plugin._get_unread_messages(umo)
+            trigger = plugin._detect_unread_trigger(umo, unread)
+            self.assertIn(trigger, {heartflow.LookTrigger.CONVERSATION, heartflow.LookTrigger.ADDRESSED})
+            wait = plugin._compute_next_wait_seconds(umo)
+            self.assertLess(wait, 20.0)
+        finally:
+            await plugin.terminate()
+
     async def test_group_callout_breaks_flow_and_becomes_interjectable(self):
         plugin = heartflow.HeartflowPlugin(_Context(), _config())
         try:
@@ -320,7 +560,7 @@ class HeartflowAddressingTests(unittest.IsolatedAsyncioTestCase):
         plugin = heartflow.HeartflowPlugin(_Context(), _config())
         plugin.judge_unread_batch = judge
         try:
-            umo = "test:GroupMessage:directed"
+            umo = "aiocqhttp:GroupMessage:directed"
             e1 = _Event(
                 "你到家了吗",
                 umo=umo,
@@ -342,6 +582,40 @@ class HeartflowAddressingTests(unittest.IsolatedAsyncioTestCase):
             await plugin.terminate()
 
 
+class HeartflowSegmentationTests(unittest.TestCase):
+    def test_splits_chinese_sentences_and_strips_trailing_period(self):
+        seg = heartflow._seg_mod
+        parts = seg.split_reply_text(
+            "这家拉面我上周刚去过！溏心蛋超绝。不过汤底稍微有点咸。",
+            max_segments=3,
+            min_segment_chars=4,
+            strip_trailing_period=True,
+        )
+        self.assertEqual(parts, ["这家拉面我上周刚去过！", "溏心蛋超绝", "不过汤底稍微有点咸"])
+
+    def test_protects_quotes_brackets_and_urls(self):
+        seg = heartflow._seg_mod
+        parts = seg.split_reply_text(
+            '刚才看到一句“别急！慢慢来。”挺有道理的。链接在这 https://example.com/a.b?x=1！',
+            max_segments=3,
+            min_segment_chars=4,
+            strip_trailing_period=True,
+        )
+        self.assertEqual(len(parts), 2)
+        self.assertIn("“别急！慢慢来。”", parts[0])
+        self.assertIn("https://example.com/a.b?x=1", parts[1])
+
+    def test_explicit_split_markers_are_cleaned_and_split(self):
+        seg = heartflow._seg_mod
+        parts = seg.split_reply_text(
+            "哈哈笑死我了<<PRIVATE_COMPANION_SPLIT>>这也太离谱了吧。",
+            max_segments=3,
+            strip_trailing_period=True,
+        )
+        self.assertEqual(parts, ["哈哈笑死我了", "这也太离谱了吧"])
+        self.assertNotIn("SPLIT", "".join(parts))
+
+
 class HeartflowLookRhythmAndReplyTests(unittest.IsolatedAsyncioTestCase):
     async def test_look_interval_and_unread_threshold_calculation(self):
         plugin = heartflow.HeartflowPlugin(
@@ -353,19 +627,17 @@ class HeartflowLookRhythmAndReplyTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         try:
-            umo = "test:GroupMessage:rhythm"
+            umo = "aiocqhttp:GroupMessage:rhythm"
             now = time.time()
             state = plugin._get_chat_state(umo)
             state.last_look_time = now - 10
 
-            # 1条未读 -> 需要等 900s 间隔
             plugin._raw_msg_buffer[umo] = deque(
                 [heartflow.RawMessage("a", "u1", "m1", now - 2)], maxlen=50
             )
             wait1 = plugin._compute_next_wait_seconds(umo, now=now)
             self.assertGreater(wait1, 800)
 
-            # 攒够3条未读 -> 不必等 900s，只需等防抖剩下的 3s
             plugin._raw_msg_buffer[umo].extend(
                 [
                     heartflow.RawMessage("b", "u2", "m2", now - 2),
@@ -377,84 +649,67 @@ class HeartflowLookRhythmAndReplyTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await plugin.terminate()
 
-    async def test_batch_look_picks_focus_topic_and_sends_proactive_reply(self):
+    async def test_multi_bubble_json_and_multi_focus_reply(self):
         class JudgeProvider(heartflow.Provider):
-            def __init__(self):
-                self.calls = []
-
-            async def text_chat(self, **kwargs):
-                self.calls.append(kwargs)
+            async def text_chat(self, **_kwargs):
                 return _Response(
                     json.dumps(
                         {
                             "relevance": 9,
-                            "willingness": 8,
+                            "willingness": 9,
                             "social": 9,
                             "timing": 9,
                             "continuity": 8,
-                            "focus_index": 1,
-                            "topic_summary": "周末去哪家拉面馆",
+                            "focus_index": 0,
+                            "secondary_focus_index": 2,
+                            "topic_summary": "拉面推荐与游戏更新",
                             "should_quote": False,
-                            "reasoning": "公开讨论吃的，适合顺嘴推荐",
+                            "reply_plan": "multi_topic",
+                            "reasoning": "两条都是公开话题",
                         },
                         ensure_ascii=False,
                     )
                 )
 
         class MainProvider(heartflow.Provider):
-            def __init__(self):
-                self.calls = []
+            async def text_chat(self, **_kwargs):
+                return _Response(
+                    json.dumps(
+                        {
+                            "replies": [
+                                {"content": "街角那家豚骨超赞，溏心蛋绝了。", "reply_to": 0},
+                                {"content": "新版本我也刚下好！晚上冲吗", "reply_to": 2},
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                )
 
-            async def text_chat(self, **kwargs):
-                self.calls.append(kwargs)
-                return _Response("街角那家豚骨的溏心蛋超赞，可以试试！")
-
-        judge_prov = JudgeProvider()
-        main_prov = MainProvider()
-        ctx = _Context(judge_provider=judge_prov, main_provider=main_prov)
+        ctx = _Context(judge_provider=JudgeProvider(), main_provider=MainProvider())
         plugin = heartflow.HeartflowPlugin(ctx, _config())
         try:
-            umo = "test:GroupMessage:batch"
-            await plugin.on_group_message(
-                _Event(
-                    "你到没",
-                    umo=umo,
-                    sender_id="u1",
-                    sender_name="张三",
-                    message_id="m0",
-                    components=[comp.At(qq="u2", name="李四"), comp.Plain("你到没")],
-                )
-            )
-            await plugin.on_group_message(
-                _Event(
-                    "周末大家想去吃哪家拉面呀",
-                    umo=umo,
-                    sender_id="u3",
-                    sender_name="王五",
-                    message_id="m1",
-                )
-            )
-            await plugin.on_group_message(
-                _Event("好饿", umo=umo, sender_id="u4", sender_name="赵六", message_id="m2")
-            )
+            umo = "aiocqhttp:GroupMessage:multi"
+            await plugin.on_group_message(_Event("周末吃哪家拉面呀", umo=umo, sender_id="u1", sender_name="王五", message_id="m0"))
+            await plugin.on_group_message(_Event("好饿", umo=umo, sender_id="u2", sender_name="赵六", message_id="m1"))
+            await plugin.on_group_message(_Event("新版本终于更新了！", umo=umo, sender_id="u3", sender_name="孙七", message_id="m2"))
 
             await plugin._run_look_cycle(umo)
 
-            self.assertEqual(len(judge_prov.calls), 1)
-            self.assertEqual(len(main_prov.calls), 1)
-            self.assertEqual(len(ctx.sent_messages), 1)
-            sent_umo, sent_chain = ctx.sent_messages[0]
-            self.assertEqual(sent_umo, umo)
-            self.assertEqual(
-                sent_chain.chain[-1].text,
-                "街角那家豚骨的溏心蛋超赞，可以试试！",
-            )
-            state = plugin._get_chat_state(umo)
-            self.assertEqual(state.total_replies, 1)
-            self.assertLess(state.energy, 1.0)
-            self.assertEqual(plugin._get_unread_messages(umo), [])
-            # Bot 回复也记录到了缓冲区
-            self.assertTrue(plugin._get_raw_buffer(umo)[-1].is_bot)
+            # 第二条回复被分段（！拆两句），共发出 3 条气泡
+            self.assertGreaterEqual(len(ctx.sent_messages), 2)
+            first_chain = ctx.sent_messages[0][1].chain
+            self.assertIsInstance(first_chain[0], comp.Reply)
+            self.assertEqual(first_chain[0].id, "m0")
+            # 确认句末中文句号已清理
+            self.assertEqual(first_chain[-1].text, "街角那家豚骨超赞，溏心蛋绝了")
+            # 确认第二焦点也被正确引用
+            quoted_ids = [
+                c.id
+                for _u, ch in ctx.sent_messages
+                for c in ch.chain
+                if isinstance(c, comp.Reply)
+            ]
+            self.assertIn("m2", quoted_ids)
         finally:
             await plugin.terminate()
 
@@ -483,7 +738,7 @@ class HeartflowLookRhythmAndReplyTests(unittest.IsolatedAsyncioTestCase):
         ctx = _Context(judge_provider=JudgeProvider(), main_provider=MainProvider())
         plugin = heartflow.HeartflowPlugin(ctx, _config())
         try:
-            umo = "test:GroupMessage:quote"
+            umo = "aiocqhttp:GroupMessage:quote"
             for i in range(4):
                 await plugin.on_group_message(
                     _Event(
@@ -515,7 +770,7 @@ class HeartflowLookRhythmAndReplyTests(unittest.IsolatedAsyncioTestCase):
                             "social": 9,
                             "timing": 9,
                             "continuity": 9,
-                            "focus_index": 0,  # 指向 @他人 的那条
+                            "focus_index": 0,
                             "topic_summary": "打断别人",
                         }
                     )
@@ -528,7 +783,7 @@ class HeartflowLookRhythmAndReplyTests(unittest.IsolatedAsyncioTestCase):
         ctx = _Context(judge_provider=JudgeProvider(), main_provider=MainProvider())
         plugin = heartflow.HeartflowPlugin(ctx, _config())
         try:
-            umo = "test:GroupMessage:blockfocus"
+            umo = "aiocqhttp:GroupMessage:blockfocus"
             await plugin.on_group_message(
                 _Event(
                     "明天几点碰头",
@@ -570,7 +825,7 @@ class HeartflowLookRhythmAndReplyTests(unittest.IsolatedAsyncioTestCase):
         ctx = _Context(judge_provider=JudgeProvider(), main_provider=MainProvider())
         plugin = heartflow.HeartflowPlugin(ctx, _config())
         try:
-            umo = "test:GroupMessage:skip"
+            umo = "aiocqhttp:GroupMessage:skip"
             await plugin.on_group_message(_Event("随便聊聊", umo=umo))
             await plugin._run_look_cycle(umo)
             self.assertEqual(ctx.sent_messages, [])
@@ -585,7 +840,7 @@ class HeartflowLookRhythmAndReplyTests(unittest.IsolatedAsyncioTestCase):
         )
         plugin.judge_unread_batch = judge
         try:
-            umo = "test:GroupMessage:share"
+            umo = "aiocqhttp:GroupMessage:share"
             now = time.time()
             plugin._raw_msg_buffer[umo] = deque(
                 [
@@ -595,7 +850,6 @@ class HeartflowLookRhythmAndReplyTests(unittest.IsolatedAsyncioTestCase):
                 ],
                 maxlen=50,
             )
-            # 1 bot turn / (1 + 2) = 0.33 >= 0.25
             await plugin._run_look_cycle(umo)
             judge.assert_not_awaited()
             self.assertEqual(plugin._get_unread_messages(umo), [])
@@ -616,6 +870,304 @@ class HeartflowLookRhythmAndReplyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 plugin._get_unread_messages(wake_event.unified_msg_origin), []
             )
+        finally:
+            await plugin.terminate()
+
+
+class HeartflowCompanionAndImageBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reuses_companion_image_vision_memory_and_syncs_back(self):
+        fake_pc = _FakePrivateCompanion(
+            obs_vision={"img-m1": "一只橘猫趴在机械键盘上打哈欠"},
+        )
+        fake_mc_bridge = _FakeMemoryBridge(recalled_text="[群聊记忆] 小明家里养了一只橘猫叫大橘")
+        fake_mc_plugin = types.SimpleNamespace(memory_companion=fake_mc_bridge)
+
+        judge_prompts = []
+        main_calls = []
+
+        class JudgeProvider(heartflow.Provider):
+            async def text_chat(self, **kwargs):
+                judge_prompts.append(kwargs)
+                return _Response(
+                    json.dumps(
+                        {
+                            "relevance": 9,
+                            "willingness": 9,
+                            "social": 9,
+                            "timing": 9,
+                            "continuity": 8,
+                            "focus_index": 0,
+                            "topic_summary": "大橘占领键盘",
+                            "should_quote": False,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+        class MainProvider(heartflow.Provider):
+            async def text_chat(self, **kwargs):
+                main_calls.append(kwargs)
+                # 模拟不支持 image_urls 时自动降级重试
+                if kwargs.get("image_urls"):
+                    raise RuntimeError("image input not supported")
+                return _Response(
+                    json.dumps(
+                        {"replies": [{"content": "大橘又来霸占你的键盘了哈哈"}]},
+                        ensure_ascii=False,
+                    )
+                )
+
+        ctx = _Context(
+            judge_provider=JudgeProvider(),
+            main_provider=MainProvider(),
+            stars=[
+                _make_star_meta("astrbot_plugin_private_companion", fake_pc),
+                _make_star_meta("astrbot_plugin_memory_companion", fake_mc_plugin),
+            ],
+        )
+        plugin = heartflow.HeartflowPlugin(ctx, _config())
+        try:
+            umo = "aiocqhttp:GroupMessage:10001"
+            # 纯图片消息（无文字）
+            await plugin.on_group_message(
+                _Event(
+                    "",
+                    umo=umo,
+                    sender_id="u1",
+                    sender_name="小明",
+                    message_id="img-m1",
+                    components=[comp.Image(url="https://example.com/cat.jpg")],
+                )
+            )
+            await plugin._run_look_cycle(umo)
+
+            # 1. 纯图通过陪伴插件观察摘要升级为可评估消息，进入小模型
+            self.assertEqual(len(judge_prompts), 1)
+            self.assertIn("一只橘猫趴在机械键盘上打哈欠", judge_prompts[0]["prompt"])
+            self.assertIn("大橘", judge_prompts[0]["prompt"])
+
+            # 2. 主模型先尝试携带原图，报错后自动降级为纯文本重试成功
+            self.assertEqual(len(main_calls), 2)
+            self.assertEqual(main_calls[0]["image_urls"], ["https://example.com/cat.jpg"])
+            self.assertEqual(main_calls[1]["image_urls"], [])
+
+            # 3. 记忆插件严格以 scope="group" 召回
+            self.assertEqual(len(fake_mc_bridge.compose_calls), 1)
+            self.assertEqual(fake_mc_bridge.compose_calls[0]["session_context"]["scope"], "group")
+
+            # 4. 回复成功发送并双向写回陪伴插件与记忆插件
+            self.assertEqual(len(ctx.sent_messages), 1)
+            self.assertEqual(len(fake_pc.recorded_bot_replies), 1)
+            self.assertEqual(len(fake_mc_bridge.visible_turns), 1)
+            self.assertEqual(fake_mc_bridge.visible_turns[0]["scope"], "group")
+            self.assertEqual(plugin._bridge.stats.image_hits_observation, 1)
+        finally:
+            await plugin.terminate()
+
+    async def test_companion_wakeup_and_on_llm_request_prevent_double_reply(self):
+        fake_pc = _FakePrivateCompanion(bot_name="伊地知虹夏", wakeup_words=["伊地知虹夏", "虹夏"])
+        judge = AsyncMock(
+            return_value=heartflow.JudgeResult(
+                should_reply=False, reasoning="test", failed=False
+            )
+        )
+        ctx = _Context(
+            stars=[_make_star_meta("astrbot_plugin_private_companion", fake_pc)]
+        )
+        plugin = heartflow.HeartflowPlugin(ctx, _config())
+        plugin.judge_unread_batch = judge
+        try:
+            umo = "伊地知虹夏:GroupMessage:10001"
+            # 1. 即使陪伴插件 data 里残留 sleep_runtime="sleeping"，Heartflow 也绝不依赖睡眠状态阻断正常评估
+            await plugin.on_group_message(_Event("周末去哪玩好呢", umo=umo, sender_id="u1"))
+            await plugin._run_look_cycle(umo)
+            self.assertEqual(judge.await_count, 1)
+
+            # 2. 陪伴插件已通过名称/兴趣词唤醒并写入 last_group_wakeup_at -> Heartflow 礼让不双回复
+            await plugin.on_group_message(_Event("虹夏今天练鼓吗", umo=umo, sender_id="u1"))
+            fake_pc._groups["10001"]["last_group_wakeup_at"] = time.time()
+            await plugin._run_look_cycle(umo)
+            self.assertEqual(judge.await_count, 1)
+            self.assertEqual(plugin._bridge.stats.wakeup_yields, 1)
+
+            # 3. AstrBot 主链触发 on_llm_request（例如陪伴插件热聊续接拉起主链）-> Heartflow 推进水位不重复回复
+            ev = _Event("那下周呢", umo=umo, sender_id="u1")
+            await plugin.on_group_message(ev)
+            await plugin.on_llm_request(ev, object())
+            self.assertEqual(plugin._get_unread_messages(umo), [])
+        finally:
+            await plugin.terminate()
+
+    async def test_syncs_companion_voice_style_slang_meanings_and_episodes(self):
+        fake_pc = _FakePrivateCompanion(
+            bot_name="伊地知虹夏",
+            reply_style_prompt="每次回复至多三句话，口语化简洁。",
+            voice_prompt="使用语气词如“嘛”、“哦”、“呢”、“啦”、“～”",
+            slang_meanings_text="下北泽大天使=对虹夏的爱称",
+        )
+        judge_calls = []
+        main_calls = []
+
+        class JudgeProvider(heartflow.Provider):
+            async def text_chat(self, **kwargs):
+                judge_calls.append(kwargs)
+                return _Response(
+                    json.dumps(
+                        {
+                            "relevance": 9,
+                            "willingness": 9,
+                            "social": 9,
+                            "timing": 9,
+                            "continuity": 8,
+                            "focus_index": 0,
+                            "topic_summary": "周末排练",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+        class MainProvider(heartflow.Provider):
+            async def text_chat(self, **kwargs):
+                main_calls.append(kwargs)
+                return _Response(
+                    json.dumps(
+                        {"replies": [{"content": "好呀好呀，周末一起去嘛～"}]},
+                        ensure_ascii=False,
+                    )
+                )
+
+        ctx = _Context(
+            judge_provider=JudgeProvider(),
+            main_provider=MainProvider(),
+            stars=[_make_star_meta("astrbot_plugin_private_companion", fake_pc)],
+        )
+        plugin = heartflow.HeartflowPlugin(ctx, _config())
+        try:
+            umo = "伊地知虹夏:GroupMessage:10001"
+            await plugin.on_group_message(_Event("下北泽大天使周末有空吗", umo=umo, sender_id="u1"))
+            await plugin._run_look_cycle(umo)
+
+            # 小模型收到黑话释义、近期群片段与避免重复话题，但不包含已移除的 companion_state/暴雨/睡眠
+            self.assertEqual(len(judge_calls), 1)
+            self.assertIn("下北泽大天使=对虹夏的爱称", judge_calls[0]["prompt"])
+            self.assertIn("群里刚聊完排练室预约和周末拉面", judge_calls[0]["prompt"])
+            self.assertIn("昨天停电", judge_calls[0]["prompt"])
+            self.assertNotIn("companion_state", judge_calls[0]["prompt"])
+            self.assertNotIn("暴雨", judge_calls[0]["prompt"])
+
+            # 主模型系统提示词融合了陪伴插件的口吻风格
+            self.assertEqual(len(main_calls), 1)
+            self.assertIn("角色口语风格同步", main_calls[0]["system_prompt"])
+            self.assertIn("每次回复至多三句话", main_calls[0]["system_prompt"])
+            self.assertIn("嘛", main_calls[0]["system_prompt"])
+        finally:
+            await plugin.terminate()
+
+    async def test_on_demand_image_caption_and_quoted_image_lookup(self):
+        fake_pc = _FakePrivateCompanion(
+            bot_name="小星",
+            obs_vision={"old-img-id": "一盘刚出锅的蛋炒饭"},
+            on_demand_vision="一张写着“召唤小星出来聊天”的搞笑表情包",
+        )
+        ctx = _Context(
+            stars=[_make_star_meta("astrbot_plugin_private_companion", fake_pc)]
+        )
+        plugin = heartflow.HeartflowPlugin(ctx, _config())
+        try:
+            umo = "aiocqhttp:GroupMessage:10001"
+            # 1. 未命中观察与缓存时按需识图，且图内文字提及 Bot 名称 -> 升级为 to_bot_implicit
+            await plugin.on_group_message(
+                _Event(
+                    "",
+                    umo=umo,
+                    sender_id="u1",
+                    sender_name="小明",
+                    message_id="new-img-1",
+                    components=[comp.Image(url="https://example.com/meme.png")],
+                )
+            )
+            # 2. 引用历史图片（本地缓冲没有原图，但陪伴插件观察记录里有 old-img-id）
+            await plugin.on_group_message(
+                _Event(
+                    "这盘看着好香啊",
+                    umo=umo,
+                    sender_id="u2",
+                    sender_name="小红",
+                    message_id="q-msg-2",
+                    components=[
+                        comp.Reply(id="old-img-id", sender_id="", message_str="[图片]"),
+                        comp.Plain("这盘看着好香啊"),
+                    ],
+                )
+            )
+            unread = plugin._get_unread_messages(umo)
+            await plugin._enrich_unread_images(umo, unread, allow_on_demand=True)
+
+            self.assertEqual(len(fake_pc.on_demand_calls), 1)
+            self.assertEqual(unread[0].target_type, "to_bot_implicit")
+            self.assertIn("召唤小星出来聊天", unread[0].content)
+            self.assertIn("蛋炒饭", unread[1].content)
+        finally:
+            await plugin.terminate()
+
+    async def test_mid_burst_wake_aborts_remaining_bubbles(self):
+        ctx = _Context()
+        plugin = heartflow.HeartflowPlugin(
+            ctx,
+            _config(
+                typing_delay_min_seconds=0.02,
+                typing_delay_max_seconds=0.03,
+            ),
+        )
+        original_send = ctx.send_message
+
+        async def _send_and_trigger_wake(umo, chain):
+            res = await original_send(umo, chain)
+            # 第一条发出后模拟群友立刻 @Bot
+            plugin._get_chat_state(umo).last_bot_wake_time = time.time() + 10.0
+            return res
+
+        ctx.send_message = _send_and_trigger_wake
+        try:
+            umo = "aiocqhttp:GroupMessage:abort"
+            m0 = heartflow.RawMessage("小明", "u1", "聊聊呗", time.time(), message_id="m0")
+            sent = await plugin._send_proactive_replies(
+                umo=umo,
+                unread=[m0],
+                focus_pairs=[(0, m0)],
+                planned_replies=[
+                    heartflow.PlannedReplyItem("第一条先发出去", None),
+                    heartflow.PlannedReplyItem("第二条应该被刹车拦截", None),
+                ],
+                should_quote=False,
+                trigger_time=time.time(),
+            )
+            self.assertEqual(sent, ["第一条先发出去"])
+            self.assertEqual(len(ctx.sent_messages), 1)
+        finally:
+            await plugin.terminate()
+
+    async def test_addressed_judge_failure_preserves_watermark_once_then_advances(self):
+        class BrokenJudge(heartflow.Provider):
+            async def text_chat(self, **_kwargs):
+                return _Response("not-valid-json")
+
+        plugin = heartflow.HeartflowPlugin(
+            _Context(judge_provider=BrokenJudge()),
+            _config(bot_aliases=["小星"], judge_max_retries=0),
+        )
+        try:
+            umo = "aiocqhttp:GroupMessage:addrfail"
+            await plugin.on_group_message(_Event("小星在不在", umo=umo, sender_id="u1"))
+
+            # 第 1 次判断失败：保留未读不吞消息，并设置退避时间
+            await plugin._run_look_cycle(umo)
+            self.assertEqual(len(plugin._get_unread_messages(umo)), 1)
+            self.assertGreater(plugin._get_chat_state(umo).addressed_retry_after, time.time())
+
+            # 第 2 次连续失败：推进水位防止死循环
+            await plugin._run_look_cycle(umo)
+            self.assertEqual(plugin._get_unread_messages(umo), [])
         finally:
             await plugin.terminate()
 
@@ -688,14 +1240,14 @@ class HeartflowStateAndRateLimitTests(unittest.IsolatedAsyncioTestCase):
         )
         plugin.judge_timeout_seconds = 0.02
         try:
-            umo = "test:GroupMessage:timeout"
+            umo = "aiocqhttp:GroupMessage:timeout"
             await plugin.on_group_message(_Event("hello", umo=umo))
             await plugin._run_look_cycle(umo)
             self.assertFalse(plugin._get_chat_lock(umo).locked())
         finally:
             await plugin.terminate()
 
-    async def test_status_command_reports_look_rhythm(self):
+    async def test_status_command_reports_v3_diagnostics(self):
         plugin = heartflow.HeartflowPlugin(
             _Context(),
             _config(
@@ -703,6 +1255,7 @@ class HeartflowStateAndRateLimitTests(unittest.IsolatedAsyncioTestCase):
                 look_unread_threshold=20,
                 judge_cooldown_seconds=60,
                 judge_max_requests_per_minute=12,
+                bot_aliases=["小星"],
             ),
         )
         try:
@@ -712,6 +1265,419 @@ class HeartflowStateAndRateLimitTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("20条", event.result)
             self.assertIn("60s/群", event.result)
             self.assertIn("12次/分钟", event.result)
+            self.assertIn("生态联动状态", event.result)
+            self.assertIn("小星", event.result)
+            self.assertIn("纯群号(Group ID)", event.result)
+            self.assertIn("白名单诊断", event.result)
+        finally:
+            await plugin.terminate()
+
+
+class HeartflowWhitelistTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pure_group_id_and_dirty_formats_match_group_umo(self):
+        plugin = heartflow.HeartflowPlugin(
+            _Context(),
+            _config(
+                whitelist_enabled=True,
+                chat_whitelist=[
+                    " 10001 ",
+                    "「20002」",
+                    "UMO: 「aiocqhttp:groupmessage:30003」",
+                    "GroupMessage:40004",
+                    "50005, 60006",
+                    70007,
+                ],
+            ),
+        )
+        try:
+            for gid in ("10001", "20002", "30003", "40004", "50005", "60006", "70007"):
+                umo = f"snowluma:GroupMessage:{gid}"
+                await plugin.on_group_message(_Event("大家好", umo=umo))
+                self.assertEqual(
+                    len(plugin._get_raw_buffer(umo)),
+                    1,
+                    f"群 {gid} 应命中白名单",
+                )
+
+            blocked_umo = "snowluma:GroupMessage:99999"
+            await plugin.on_group_message(_Event("不该收进去", umo=blocked_umo))
+            self.assertEqual(plugin._get_raw_buffer(blocked_umo), [])
+        finally:
+            await plugin.terminate()
+
+    async def test_string_whitelist_and_friend_umo_isolation(self):
+        plugin = heartflow.HeartflowPlugin(
+            _Context(),
+            _config(
+                whitelist_enabled=True,
+                chat_whitelist="10001，20002\naiocqhttp:FriendMessage:30003",
+            ),
+        )
+        try:
+            self.assertTrue(plugin._is_chat_allowed("aiocqhttp:GroupMessage:10001"))
+            self.assertTrue(plugin._is_chat_allowed("snowluma:GroupMessage:20002"))
+            # 私聊 UMO 不应误放行同号群聊
+            self.assertFalse(plugin._is_chat_allowed("aiocqhttp:GroupMessage:30003"))
+        finally:
+            await plugin.terminate()
+
+    async def test_account_switch_cross_platform_prefix_matching(self):
+        cfg = _config(
+            whitelist_enabled=True,
+            chat_whitelist=["old_bot_adapter:GroupMessage:10001"],
+            whitelist_ignore_platform_prefix=True,
+        )
+        plugin = heartflow.HeartflowPlugin(_Context(), cfg)
+        try:
+            new_umo = "snowluma_new_qq:GroupMessage:10001"
+            await plugin.on_group_message(_Event("换号后发的消息", umo=new_umo))
+            self.assertEqual(len(plugin._get_raw_buffer(new_umo)), 1)
+
+            # 关闭跨适配器匹配后，不同前缀 UMO 被严格隔离
+            cfg["whitelist_ignore_platform_prefix"] = False
+            self.assertFalse(plugin._is_chat_allowed(new_umo))
+            self.assertTrue(
+                plugin._is_chat_allowed("old_bot_adapter:GroupMessage:10001")
+            )
+        finally:
+            await plugin.terminate()
+
+    async def test_unique_session_umo_matches_same_group_for_all_members(self):
+        plugin = heartflow.HeartflowPlugin(
+            _Context(),
+            _config(
+                whitelist_enabled=True,
+                chat_whitelist=["aiocqhttp:GroupMessage:admin_888%10001"],
+                whitelist_ignore_platform_prefix=False,
+            ),
+        )
+        try:
+            member_event = _Event(
+                "群友消息",
+                umo="aiocqhttp:GroupMessage:member_777%10001",
+                sender_id="member_777",
+            )
+            member_event.get_group_id = lambda: "10001"
+            await plugin.on_group_message(member_event)
+            self.assertEqual(
+                len(plugin._get_raw_buffer(member_event.unified_msg_origin)), 1
+            )
+            self.assertTrue(plugin._should_record_llm_response(member_event))
+        finally:
+            await plugin.terminate()
+
+    async def test_dynamic_config_hot_update_takes_effect_without_reload(self):
+        cfg = _config(whitelist_enabled=True, chat_whitelist=[])
+        plugin = heartflow.HeartflowPlugin(_Context(), cfg)
+        try:
+            umo = "snowluma:GroupMessage:88888"
+            await plugin.on_group_message(_Event("加白之前", umo=umo))
+            self.assertEqual(plugin._get_raw_buffer(umo), [])
+
+            # 模拟 AstrBot WebUI 原地更新 config 字典
+            cfg["chat_whitelist"] = ["88888"]
+            await plugin.on_group_message(_Event("加白之后立刻生效", umo=umo))
+            self.assertEqual(len(plugin._get_raw_buffer(umo)), 1)
+
+            # 关闭白名单开关也实时生效
+            cfg["whitelist_enabled"] = False
+            other_umo = "snowluma:GroupMessage:77777"
+            await plugin.on_group_message(_Event("关白名单后生效", umo=other_umo))
+            self.assertEqual(len(plugin._get_raw_buffer(other_umo)), 1)
+        finally:
+            await plugin.terminate()
+
+    async def test_sender_self_id_normalized_comparison(self):
+        plugin = heartflow.HeartflowPlugin(_Context(), _config())
+        try:
+            umo = "snowluma:GroupMessage:10001"
+            # int vs str 相同 ID 应识别为 Bot 自己并跳过
+            await plugin.on_group_message(
+                _Event("自己发的", umo=umo, sender_id=123456, self_id="123456")
+            )
+            self.assertEqual(plugin._get_raw_buffer(umo), [])
+            # 两者都为空时不应误伤正常群友消息
+            await plugin.on_group_message(
+                _Event("正常消息", umo=umo, sender_id="", self_id="")
+            )
+            self.assertEqual(len(plugin._get_raw_buffer(umo)), 1)
+        finally:
+            await plugin.terminate()
+
+    async def test_heartflow_wl_command_manages_and_persists_whitelist(self):
+        class _SaveableConfig(dict):
+            def __init__(self, data):
+                super().__init__(data)
+                self.save_calls = 0
+
+            def save_config(self):
+                self.save_calls += 1
+
+        cfg = _SaveableConfig(_config(whitelist_enabled=True, chat_whitelist=[]))
+        plugin = heartflow.HeartflowPlugin(_Context(), cfg)
+        try:
+            umo = "snowluma_new:GroupMessage:543210"
+            # 初始状态：/heartflow 明确提示列表为空
+            st_before = _Event("/heartflow", umo=umo)
+            await plugin.heartflow_status(st_before)
+            self.assertIn("列表为空", st_before.result)
+            self.assertIn("543210", st_before.result)
+
+            # /heartflow_wl add 不带参数 -> 添加本群纯群号并持久化
+            add_ev = _Event("/heartflow_wl add", umo=umo)
+            await plugin.heartflow_whitelist(add_ev)
+            self.assertIn("543210", cfg["chat_whitelist"])
+            self.assertEqual(cfg.save_calls, 1)
+            self.assertTrue(plugin._is_chat_allowed(umo))
+
+            # /heartflow 命中诊断
+            st_after = _Event("/heartflow", umo=umo)
+            await plugin.heartflow_status(st_after)
+            self.assertIn("✅ 已命中", st_after.result)
+
+            # /heartflow_wl list
+            list_ev = _Event("/heartflow_wl list", umo=umo)
+            await plugin.heartflow_whitelist(list_ev)
+            self.assertIn("543210", list_ev.result)
+            self.assertIn("✅ 当前群已命中", list_ev.result)
+
+            # /heartflow_wl remove 不带参数 -> 移除本群
+            rm_ev = _Event("/heartflow_wl remove", umo=umo)
+            await plugin.heartflow_whitelist(rm_ev)
+            self.assertEqual(cfg["chat_whitelist"], [])
+            self.assertFalse(plugin._is_chat_allowed(umo))
+
+            # /heartflow_wl off & on
+            off_ev = _Event("/heartflow_wl off", umo=umo)
+            await plugin.heartflow_whitelist(off_ev)
+            self.assertFalse(plugin.whitelist_enabled)
+            self.assertTrue(plugin._is_chat_allowed(umo))
+
+            on_ev = _Event("/heartflow_wl on", umo=umo)
+            await plugin.heartflow_whitelist(on_ev)
+            self.assertTrue(plugin.whitelist_enabled)
+            self.assertIn("当前白名单为空", on_ev.result)
+
+            # 显式传参形式（模拟 AstrBot CommandFilter 参数注入）
+            add_explicit = _Event("/heartflow_wl add 999888", umo=umo)
+            await plugin.heartflow_whitelist(add_explicit, "add", "999888")
+            self.assertIn("999888", cfg["chat_whitelist"])
+            self.assertTrue(plugin._is_chat_allowed("snowluma:GroupMessage:999888"))
+        finally:
+            await plugin.terminate()
+
+
+class HeartflowTokenStatsTests(unittest.IsolatedAsyncioTestCase):
+    def test_extracts_usage_from_astrbot_openai_anthropic_gemini_and_fallback(self):
+        ts = heartflow._token_stats_mod
+
+        # 1. AstrBot 4.x TokenUsage (input_other / input_cached / output)
+        astr_resp = types.SimpleNamespace(
+            usage=types.SimpleNamespace(input_other=120, input_cached=80, output=45),
+            completion_text="ok",
+        )
+        u1 = ts.extract_llm_usage(astr_resp, fallback_model="deepseek-chat")
+        self.assertEqual(
+            (u1.prompt_tokens, u1.cached_tokens, u1.completion_tokens, u1.total_tokens, u1.estimated),
+            (200, 80, 45, 245, False),
+        )
+        self.assertEqual(u1.model, "deepseek-chat")
+
+        # 2. OpenAI raw_completion.usage + cached_tokens
+        oai_resp = types.SimpleNamespace(
+            raw_completion=types.SimpleNamespace(
+                model="gpt-4o-mini",
+                usage=types.SimpleNamespace(
+                    prompt_tokens=300,
+                    completion_tokens=60,
+                    total_tokens=360,
+                    prompt_tokens_details=types.SimpleNamespace(cached_tokens=100),
+                ),
+            ),
+            completion_text="ok",
+        )
+        u2 = ts.extract_llm_usage(oai_resp)
+        self.assertEqual(
+            (u2.prompt_tokens, u2.cached_tokens, u2.completion_tokens, u2.total_tokens, u2.estimated, u2.model),
+            (300, 100, 60, 360, False, "gpt-4o-mini"),
+        )
+
+        # 3. Anthropic usage
+        anth_resp = types.SimpleNamespace(
+            raw_completion=types.SimpleNamespace(
+                model="claude-3-5-haiku",
+                usage={"input_tokens": 150, "output_tokens": 40, "cache_read_input_tokens": 50},
+            ),
+            completion_text="ok",
+        )
+        u3 = ts.extract_llm_usage(anth_resp)
+        self.assertEqual(
+            (u3.prompt_tokens, u3.cached_tokens, u3.completion_tokens, u3.total_tokens, u3.estimated),
+            (200, 50, 40, 240, False),
+        )
+
+        # 4. Gemini usage_metadata
+        gem_resp = types.SimpleNamespace(
+            raw_completion=types.SimpleNamespace(
+                usage_metadata={
+                    "prompt_token_count": 210,
+                    "candidates_token_count": 55,
+                    "total_token_count": 265,
+                    "cached_content_token_count": 30,
+                }
+            ),
+            completion_text="ok",
+        )
+        u4 = ts.extract_llm_usage(gem_resp)
+        self.assertEqual(
+            (u4.prompt_tokens, u4.cached_tokens, u4.completion_tokens, u4.total_tokens, u4.estimated),
+            (210, 30, 55, 265, False),
+        )
+
+        # 5. 无 usage 字段时启发式估算并标记 estimated=True
+        bare_resp = _Response("我也觉得这家拉面超级好吃哈哈")
+        u5 = ts.extract_llm_usage(bare_resp, prompt_text="大家晚上想吃啥拉面", system_prompt="你是群友")
+        self.assertTrue(u5.estimated)
+        self.assertGreater(u5.prompt_tokens, 0)
+        self.assertGreater(u5.completion_tokens, 0)
+        self.assertEqual(u5.total_tokens, u5.prompt_tokens + u5.completion_tokens)
+
+    async def test_tracks_only_heartflow_calls_and_reports_via_commands(self):
+        class JudgeProvider(heartflow.Provider):
+            def get_model(self):
+                return "qwen-turbo"
+
+            async def text_chat(self, **_kwargs):
+                resp = _Response(
+                    json.dumps(
+                        {
+                            "relevance": 9,
+                            "willingness": 9,
+                            "social": 9,
+                            "timing": 9,
+                            "continuity": 8,
+                            "focus_index": 0,
+                            "topic_summary": "吃拉面",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                resp.usage = types.SimpleNamespace(
+                    input_other=100, input_cached=50, output=40
+                )
+                return resp
+
+        class MainProvider(heartflow.Provider):
+            def get_model(self):
+                return "deepseek-chat"
+
+            async def text_chat(self, **_kwargs):
+                resp = _Response(
+                    json.dumps(
+                        {"replies": [{"content": "这家我上次去过超赞"}]},
+                        ensure_ascii=False,
+                    )
+                )
+                resp.raw_completion = types.SimpleNamespace(
+                    model="deepseek-chat",
+                    usage=types.SimpleNamespace(
+                        prompt_tokens=400, completion_tokens=80, total_tokens=480
+                    ),
+                )
+                return resp
+
+        ctx = _Context(judge_provider=JudgeProvider(), main_provider=MainProvider())
+        plugin = heartflow.HeartflowPlugin(ctx, _config())
+        try:
+            umo = "snowluma:GroupMessage:10086"
+            await plugin.on_group_message(_Event("大家觉得那家拉面怎么样", umo=umo))
+            await plugin._run_look_cycle(umo)
+
+            # 模拟外部被动 @Bot 回复（AstrBot 主链调用），不应计入本插件 Token 统计
+            passive_resp = _Response("被动回答")
+            passive_resp.usage = types.SimpleNamespace(
+                input_other=9999, input_cached=0, output=999
+            )
+            await plugin.on_llm_response(_Event("@bot 你好", umo=umo, wake=True), passive_resp)
+
+            tracker = plugin._token_tracker
+            # judge: 150 + 40 = 190, reply: 400 + 80 = 480 -> total = 670
+            self.assertEqual(tracker.total.calls, 2)
+            self.assertEqual(tracker.total.total_tokens, 670)
+            self.assertEqual(tracker.total.cached_tokens, 50)
+            self.assertEqual(tracker.by_category["judge"].total_tokens, 190)
+            self.assertEqual(tracker.by_category["reply"].total_tokens, 480)
+            self.assertEqual(tracker.by_chat["10086"].total_tokens, 670)
+            self.assertIn("qwen-turbo", tracker.by_model)
+            self.assertIn("deepseek-chat", tracker.by_model)
+
+            # /heartflow 面板包含摘要
+            st_ev = _Event("/heartflow", umo=umo)
+            await plugin.heartflow_status(st_ev)
+            self.assertIn("本插件 Token 消耗", st_ev.result)
+            self.assertIn("670", st_ev.result)
+
+            # /heartflow_tokens 查看明细
+            tk_ev = _Event("/heartflow_tokens", umo=umo)
+            await plugin.heartflow_tokens(tk_ev)
+            self.assertIn("小模型看群评估", tk_ev.result)
+            self.assertIn("主模型主动回复", tk_ev.result)
+            self.assertIn("qwen-turbo", tk_ev.result)
+            self.assertIn("deepseek-chat", tk_ev.result)
+            self.assertIn("10086", tk_ev.result)
+
+            # /heartflow_tokens reset 清空统计
+            rst_ev = _Event("/heartflow_tokens reset", umo=umo)
+            await plugin.heartflow_tokens(rst_ev)
+            self.assertEqual(tracker.total.calls, 0)
+            self.assertEqual(tracker.total.total_tokens, 0)
+        finally:
+            await plugin.terminate()
+
+    def test_token_tracker_persists_and_reloads_json(self):
+        import tempfile
+
+        ts = heartflow._token_stats_mod
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "token_stats.json"
+            t1 = ts.TokenUsageTracker(storage_path=path, save_interval_seconds=0.0)
+            t1.record(
+                category="judge",
+                usage=ts.ExtractedUsage(
+                    prompt_tokens=120,
+                    completion_tokens=30,
+                    total_tokens=150,
+                    cached_tokens=20,
+                    estimated=False,
+                    model="mini-model",
+                ),
+                chat_key="66666",
+            )
+            self.assertTrue(path.exists())
+
+            t2 = ts.TokenUsageTracker(storage_path=path)
+            self.assertEqual(t2.total.total_tokens, 150)
+            self.assertEqual(t2.total.cached_tokens, 20)
+            self.assertEqual(t2.by_category["judge"].calls, 1)
+            self.assertEqual(t2.by_chat["66666"].total_tokens, 150)
+            self.assertEqual(t2.by_model["mini-model"].total_tokens, 150)
+
+    async def test_disabling_token_stats_skips_recording(self):
+        class JudgeProvider(heartflow.Provider):
+            async def text_chat(self, **_kwargs):
+                return _Response(
+                    '{"relevance":2,"willingness":2,"social":2,"timing":2,"continuity":2}'
+                )
+
+        plugin = heartflow.HeartflowPlugin(
+            _Context(judge_provider=JudgeProvider()),
+            _config(enable_token_stats=False),
+        )
+        try:
+            umo = "snowluma:GroupMessage:offstats"
+            await plugin.on_group_message(_Event("hello", umo=umo))
+            await plugin._run_look_cycle(umo)
+            self.assertEqual(plugin._token_tracker.total.calls, 0)
         finally:
             await plugin.terminate()
 

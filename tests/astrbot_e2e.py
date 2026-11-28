@@ -88,6 +88,7 @@ async def _run(plugin_root: Path) -> dict:
                     "focus_index": 1,
                     "topic_summary": "group discussion",
                     "should_quote": False,
+                    "reply_plan": "multi_burst",
                     "reasoning": "deterministic e2e score",
                 }
                 return LLMResponse(
@@ -96,7 +97,15 @@ async def _run(plugin_root: Path) -> dict:
                 )
             return LLMResponse(
                 role="assistant",
-                completion_text="A natural proactive reply.",
+                completion_text=json.dumps(
+                    {
+                        "replies": [
+                            {"content": "我也想去吃拉面！", "reply_to": None},
+                            {"content": "街角那家不错", "reply_to": None},
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
             )
 
     class RecordingEvent(AstrMessageEvent):
@@ -168,6 +177,9 @@ async def _run(plugin_root: Path) -> dict:
                 "min_reply_interval_seconds": 0,
                 "judge_max_retries": 1,
                 "judge_timeout_seconds": 5,
+                "typing_delay_min_seconds": 0.0,
+                "typing_delay_max_seconds": 0.0,
+                "quiet_hours_mode": "off",
             }
         )
 
@@ -264,15 +276,21 @@ async def _run(plugin_root: Path) -> dict:
         assert len(judge_provider.calls) == 0
         assert len(sent_messages) == 0
 
-        # 2. 攒批看群 + 选中公开话题 + 主模型主动发送
-        e1 = make_event("batch-group", "你到家没", sender_id="u1", sender_name="张三", components=[At(qq="u2", name="李四"), Plain("你到家没")])
+        # 2. 攒批看群 + 选中公开话题 + 主模型多气泡主动发送
+        e1 = make_event(
+            "batch-group",
+            "你到家没",
+            sender_id="u1",
+            sender_name="张三",
+            components=[At(qq="u2", name="李四"), Plain("你到家没")],
+        )
         e2 = make_event("batch-group", "大家周末想去吃啥", sender_id="u3", sender_name="王五")
         await dispatch_group_message(e1)
         await dispatch_group_message(e2)
         await plugin._run_look_cycle(e1.unified_msg_origin)
         assert len(judge_provider.calls) == 1
         assert len(main_provider.calls) == 1
-        assert len(sent_messages) == 1
+        assert len(sent_messages) == 2
 
         # 3. 正常唤醒回复也写入缓冲区
         wake_event = make_event("wake-group", "A direct wake message", wake=True)
@@ -291,7 +309,7 @@ async def _run(plugin_root: Path) -> dict:
         "schema_loaded_by_astrbot": True,
         "real_handler_registration": True,
         "directed_messages_filtered": True,
-        "batch_look_and_send": True,
+        "batch_look_and_multi_bubble_send": True,
         "wake_response_recorded": True,
     }
 

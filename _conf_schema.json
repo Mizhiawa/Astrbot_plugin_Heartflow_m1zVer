@@ -3,7 +3,7 @@
     "description": "启用心流主动回复",
     "type": "bool",
     "default": false,
-    "hint": "启用后，机器人将定期/攒够未读后像真人一样看群并智能决定是否主动参与话题"
+    "hint": "启用后，机器人将像真人一样按节奏翻看未读群聊、识别隐式点名与热聊续接，并自然多气泡参与话题"
   },
   "judge_provider_name": {
     "description": "判断模型提供商",
@@ -16,7 +16,7 @@
     "description": "定时看群间隔（秒）",
     "type": "int",
     "default": 900,
-    "hint": "有未读消息时，距离上次看群超过该秒数后触发一次批量评估（推荐 600~1800 秒，即 10~30 分钟，省 Token 且拟人）",
+    "hint": "有未读消息时，距离上次看群超过该秒数后触发一次常规批量评估（推荐 300~1800 秒）",
     "slider": {
       "min": 60,
       "max": 3600,
@@ -56,11 +56,272 @@
       "step": 5
     }
   },
+  "enable_implicit_addressing": {
+    "description": "启用隐式点名与热聊续接",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，自动识别“提到 Bot 名字/别名、引用回复 Bot 但未触发唤醒、刚聊完后对方追问”等情况，绕过长定时立即短防抖评估"
+  },
+  "bot_aliases": {
+    "description": "机器人名称/别名列表",
+    "type": "list",
+    "default": [],
+    "hint": "用于识别群里没 @ 但直接叫名字的话；若安装了 private_companion 会自动同步其角色名与强唤醒词，此处可补充额外昵称"
+  },
+  "addressed_debounce_seconds": {
+    "description": "隐式点名短防抖（秒）",
+    "type": "int",
+    "default": 3,
+    "hint": "检测到明显对 Bot 说话但未唤醒时的静默等待秒数，既不漏接也不抢话，同时避开陪伴插件的入站防抖",
+    "slider": {
+      "min": 0,
+      "max": 15,
+      "step": 1
+    }
+  },
+  "conversation_window_seconds": {
+    "description": "热聊续接窗口（秒）",
+    "type": "int",
+    "default": 180,
+    "hint": "Bot 在群里说完话后，多少秒内刚才的对话对象继续开口会触发低门槛热聊续接（0 表示关闭）",
+    "slider": {
+      "min": 0,
+      "max": 900,
+      "step": 30
+    }
+  },
+  "conversation_cooldown_seconds": {
+    "description": "热聊续接最短间隔（秒）",
+    "type": "int",
+    "default": 16,
+    "hint": "热聊续接模式下两次发言的最短间隔秒数，防止与同一人瞬间刷屏",
+    "slider": {
+      "min": 0,
+      "max": 180,
+      "step": 2
+    }
+  },
+  "conversation_max_turns": {
+    "description": "单次热聊最大连续追答轮数",
+    "type": "int",
+    "default": 3,
+    "hint": "不 @Bot 的热聊续接最多连续追答几轮，超过后回落到常规节奏，避免变成两人无限拉扯",
+    "slider": {
+      "min": 0,
+      "max": 10,
+      "step": 1
+    }
+  },
+  "allow_multi_focus": {
+    "description": "允许单次看群回应多个焦点",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，如果未读消息中同时存在两条彼此独立且都值得搭理的话题（或一条点名+一条趣图），允许小模型选出主/次焦点分别自然接话"
+  },
+  "max_replies_per_look": {
+    "description": "单次看群最多逻辑回复条数",
+    "type": "int",
+    "default": 2,
+    "hint": "主模型单次看群最多输出几条独立回复项（1~4），类似真人看一次群顺手连发两三句",
+    "slider": {
+      "min": 1,
+      "max": 4,
+      "step": 1
+    }
+  },
+  "enable_segmentation": {
+    "description": "启用拟人化智能分段发送",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，较长或包含多句的回复会自动保护引号/括号/URL/代码块后拆分为自然短气泡，并带模拟打字延迟逐条发送"
+  },
+  "max_segments_per_reply": {
+    "description": "单条回复最多拆分段数",
+    "type": "int",
+    "default": 3,
+    "hint": "单条逻辑回复最多拆成几条气泡发送",
+    "slider": {
+      "min": 1,
+      "max": 6,
+      "step": 1
+    }
+  },
+  "max_total_bubbles_per_look": {
+    "description": "单次看群总气泡上限",
+    "type": "int",
+    "default": 4,
+    "hint": "整轮看群最多发送的物理消息气泡总数，防止刷屏",
+    "slider": {
+      "min": 1,
+      "max": 8,
+      "step": 1
+    }
+  },
+  "segment_min_chars": {
+    "description": "分段最小字数",
+    "type": "int",
+    "default": 5,
+    "hint": "过短的碎片会自动与相邻句子合并，避免出现孤零零的 1~2 字气泡",
+    "slider": {
+      "min": 1,
+      "max": 20,
+      "step": 1
+    }
+  },
+  "strip_trailing_period": {
+    "description": "去除气泡末尾中文句号",
+    "type": "bool",
+    "default": true,
+    "hint": "去掉每条气泡末尾单个中文句号“。”（保留感叹号、问号、省略号、波浪号），更接近真实手机打字习惯"
+  },
+  "typing_delay_min_seconds": {
+    "description": "气泡间最小打字延迟（秒）",
+    "type": "float",
+    "default": 1.2,
+    "hint": "连续发送多条气泡时的最小等待秒数",
+    "slider": {
+      "min": 0,
+      "max": 5,
+      "step": 0.2
+    }
+  },
+  "typing_delay_max_seconds": {
+    "description": "气泡间最大打字延迟（秒）",
+    "type": "float",
+    "default": 3.2,
+    "hint": "连续发送多条气泡时的最大等待秒数（根据下一条字数自动计算）",
+    "slider": {
+      "min": 0,
+      "max": 10,
+      "step": 0.2
+    }
+  },
+  "use_companion_segmentation": {
+    "description": "优先复用陪伴插件分段配置",
+    "type": "bool",
+    "default": true,
+    "hint": "若检测到 private_companion 已开启主动分段规则，优先借用其分段与间隔逻辑，否则使用心流内置分段器"
+  },
+  "follow_astrbot_segmented_reply": {
+    "description": "遵循 AstrBot 分段清理规则",
+    "type": "bool",
+    "default": true,
+    "hint": "若 AstrBot 全局启用了 platform_settings.segmented_reply，自动读取其 content_cleanup_rule 与字数阈值"
+  },
+  "enable_image_understanding": {
+    "description": "启用群聊图片视觉理解",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，带图消息不再被当作无意义媒体直接丢弃，而是优先复用陪伴插件的图片观察摘要与持久视觉缓存"
+  },
+  "image_vision_on_demand": {
+    "description": "未命中缓存时借用陪伴插件按需识图",
+    "type": "bool",
+    "default": true,
+    "hint": "若群图未命中陪伴插件观察/缓存，按需调用陪伴插件的视觉转写能力（自带 GIF 九宫格抽帧与缓存写入）"
+  },
+  "max_on_demand_images_per_look": {
+    "description": "单次看群按需识图上限（张）",
+    "type": "int",
+    "default": 2,
+    "hint": "限制单次看群最多按需调用几次视觉识图，控制成本与延迟",
+    "slider": {
+      "min": 0,
+      "max": 6,
+      "step": 1
+    }
+  },
+  "image_vision_wait_seconds": {
+    "description": "等待陪伴插件后台识图秒数",
+    "type": "float",
+    "default": 4.0,
+    "hint": "若陪伴插件后台正在识别该群图，最多等待多少秒拿现成结果（配合陪伴插件群图理解可最大化零成本复用）",
+    "slider": {
+      "min": 0,
+      "max": 15,
+      "step": 0.5
+    }
+  },
+  "pass_focus_images_to_main_model": {
+    "description": "将焦点原图传给主模型（多模态）",
+    "type": "bool",
+    "default": true,
+    "hint": "当选中的焦点消息包含或引用了图片时，直接将原图传给主模型查看；若主模型不支持多模态会自动降级为纯文本+视觉摘要重试"
+  },
+  "enable_companion_bridge": {
+    "description": "启用陪伴/记忆插件生态协同",
+    "type": "bool",
+    "default": true,
+    "hint": "自动发现运行中的 astrbot_plugin_private_companion (v6.7.0) 与 astrbot_plugin_memory_companion (v1.10.4)，复用群图视觉、群黑话/片段观察、口语风格与唤醒防撞（不依赖生活状态与日程作息）；未安装时自动独立运行"
+  },
+  "enable_memory_companion_recall": {
+    "description": "启用长期记忆插件群聊召回",
+    "type": "bool",
+    "default": true,
+    "hint": "评估与生成回复前，通过 memory_companion 严格按 scope=group 召回本群长期记忆参考（绝不泄露私聊记忆）"
+  },
+  "memory_recall_max_chars": {
+    "description": "记忆参考最大字符预算",
+    "type": "int",
+    "default": 700,
+    "hint": "注入判断模型和主模型的长期记忆参考上限",
+    "slider": {
+      "min": 200,
+      "max": 1500,
+      "step": 100
+    }
+  },
+  "memory_recall_timeout_seconds": {
+    "description": "记忆检索超时（秒）",
+    "type": "float",
+    "default": 1.8,
+    "hint": "超时则跳过记忆参考，绝不阻塞群聊回复",
+    "slider": {
+      "min": 0.3,
+      "max": 5.0,
+      "step": 0.3
+    }
+  },
+  "sync_replies_to_companions": {
+    "description": "主动回复双向写回陪伴与记忆插件",
+    "type": "bool",
+    "default": true,
+    "hint": "发送成功后自动将回复写入 private_companion 群观察记录与 memory_companion 可见时间线，消除上下文断层"
+  },
+  "quiet_hours_mode": {
+    "description": "深夜静默时段策略",
+    "type": "string",
+    "default": "raise_threshold",
+    "options": ["off", "raise_threshold", "mute"],
+    "hint": "深夜时段对常规主动插话的处理：off=不限制，raise_threshold=提高回复门槛(+0.15)，mute=暂停常规插话（被直接点名不受限）"
+  },
+  "quiet_hours_start": {
+    "description": "深夜时段开始小时（0-23）",
+    "type": "int",
+    "default": 2,
+    "hint": "例如 2 表示凌晨 2 点开始（若开始等于结束则不生效）",
+    "slider": {
+      "min": 0,
+      "max": 23,
+      "step": 1
+    }
+  },
+  "quiet_hours_end": {
+    "description": "深夜时段结束小时（0-23）",
+    "type": "int",
+    "default": 8,
+    "hint": "例如 8 表示早上 8 点结束",
+    "slider": {
+      "min": 0,
+      "max": 23,
+      "step": 1
+    }
+  },
   "reply_threshold": {
     "description": "回复阈值(0-1)",
     "type": "float",
     "default": 0.62,
-    "hint": "综合评分超过此阈值才会主动回复，值越高越严格",
+    "hint": "常规看群综合评分超过此阈值才会主动回复；隐式点名和热聊续接会自动适度放宽门槛",
     "slider": {
       "min": 0,
       "max": 1,
@@ -112,10 +373,10 @@
     }
   },
   "min_reply_interval_seconds": {
-    "description": "最短主动回复间隔（秒）",
+    "description": "常规最短主动回复间隔（秒）",
     "type": "int",
     "default": 300,
-    "hint": "两次心流主动回复之间的最短间隔秒数（0 表示不限制）",
+    "hint": "两次常规看群主动回复之间的最短间隔秒数（0 表示不限制；隐式点名与热聊续接不受此长间隔限制）",
     "slider": {
       "min": 0,
       "max": 86400,
@@ -126,7 +387,7 @@
     "description": "看群判断最小冷却（秒/群）",
     "type": "int",
     "default": 60,
-    "hint": "同一群聊两次调用小模型看群之间的最短间隔秒数，防止高活跃群频繁触发定量看群（0 表示不限制）",
+    "hint": "同一群聊两次常规调用小模型看群之间的最短间隔秒数（0 表示不限制）",
     "slider": {
       "min": 0,
       "max": 3600,
@@ -148,7 +409,7 @@
     "description": "近期发言占比上限(0-1)",
     "type": "float",
     "default": 0.25,
-    "hint": "近15分钟内机器人发言轮次占群聊消息比例达到该值时暂停主动插嘴，避免刷屏（0 或 1 表示不限制）",
+    "hint": "近15分钟内机器人开口轮次占近期群聊比例达到该值时暂停常规插嘴（0 或 1 表示不限制）",
     "slider": {
       "min": 0,
       "max": 1,
@@ -159,31 +420,43 @@
     "description": "过滤明显对他人的定向发言",
     "type": "bool",
     "default": true,
-    "hint": "开启后，自动识别 @他人、引用回复他人、以及群友短时间一对一接龙对话；全为定向对话时跳过看群，且禁止选为回复焦点"
+    "hint": "开启后，自动识别 @他人、引用回复他人、以及群友短时间一对一接龙（含无 @ 快速来回接龙）；全为定向对话时跳过看群，且禁止选为回复焦点"
   },
   "allow_quote_reply": {
     "description": "允许引用特定历史消息",
     "type": "bool",
     "default": true,
-    "hint": "开启后，当想回复的话题已被后续无关消息刷过去几条时，允许引用对应的目标消息发送回复"
+    "hint": "开启后，当想回复的话题已被后续无关消息刷过去几条、或同时回应多个焦点时，允许引用对应的目标消息发送回复"
   },
   "whitelist_enabled": {
     "description": "启用群聊白名单",
     "type": "bool",
     "default": false,
-    "hint": "启用后只有白名单中的群聊才会触发心流回复"
+    "hint": "启用后只有白名单中的群聊才会触发心流回复（实时读取生效，也可在群内用 /heartflow_wl 管理）"
   },
   "chat_whitelist": {
     "description": "群聊白名单",
     "type": "list",
     "default": [],
-    "hint": "允许心流回复的群聊sid列表，/sid获取"
+    "hint": "允许心流回复的群聊列表：推荐直接填纯 QQ 群号（如 123456789），也兼容 /sid 获取的完整 UMO（如 aiocqhttp:GroupMessage:123456789），会自动清理空格与引号"
+  },
+  "whitelist_ignore_platform_prefix": {
+    "description": "白名单跨适配器按群号匹配",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，即使白名单里填的是旧号/旧适配器的完整 UMO，换 QQ 号或更换 SnowLuma/aiocqhttp 适配器前缀后仍能按群号正常命中；同实例多 Bot 需按适配器严格隔离时可关闭"
+  },
+  "enable_token_stats": {
+    "description": "启用 Token 消耗统计",
+    "type": "bool",
+    "default": true,
+    "hint": "统计小模型看群评估、主模型主动回复与人格压缩的 Token 消耗（优先读取 API 精确 usage，缺失时自动估算），可通过 /heartflow_tokens 查看明细"
   },
   "judge_relevance": {
     "description": "判断权重的内容价值度",
     "type": "float",
     "default": 0.3,
-    "hint": "未读消息里是否有有趣、有价值且符合角色设定的话题（默认30%）",
+    "hint": "未读消息里是否有对着自己说、或有趣且符合角色设定的公开话题（默认30%）",
     "slider": {
       "min": 0,
       "max": 1,
@@ -194,7 +467,7 @@
     "description": "判断权重的回复意愿",
     "type": "float",
     "default": 0.25,
-    "hint": "结合精力和人设，机器人是否真正有话想说（默认25%）",
+    "hint": "结合精力、陪伴状态和人设，机器人是否真正有话想说（默认25%）",
     "slider": {
       "min": 0,
       "max": 1,
@@ -216,7 +489,7 @@
     "description": "判断权重的时机与活跃状态",
     "type": "float",
     "default": 0.15,
-    "hint": "结合话题是否还未聊过去以及上次发言间隔，时机是否恰当（默认15%）",
+    "hint": "结合话题是否还未聊过去以及时段/发言间隔，时机是否恰当（默认15%）",
     "slider": {
       "min": 0,
       "max": 1,
@@ -227,7 +500,7 @@
     "description": "判断权重的对话连贯性",
     "type": "float",
     "default": 0.1,
-    "hint": "话题的开放度、未完结程度或与上次互动的衔接感（默认10%）",
+    "hint": "话题的开放度、未完结程度或与上次互动/记忆的衔接感（默认10%）",
     "slider": {
       "min": 0,
       "max": 1,
