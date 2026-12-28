@@ -82,7 +82,9 @@ Astrbot_plugin_Heartflow/
 | `image_vision_wait_seconds` | `4.0` | 等待陪伴插件后台识图任务的最大秒数 |
 | `pass_focus_images_to_main_model` | `true` | 将焦点消息原图直传多模态主模型（失败自动降级） |
 | `enable_companion_bridge` | `true` | 自动协同 `private_companion` 与 `memory_companion`（含唤醒防撞与口吻同步） |
-| `enable_memory_companion_recall` | `true` | 严格按 `scope=group` 召回长期记忆 |
+| `enable_memory_companion_recall` | `true` | 严格按 `scope=group` 召回长期记忆（内置连续超时自动熔断） |
+| `memory_recall_stage` | `reply_only` | 召回时机：`reply_only`（决定回复后按焦点精准召回，推荐）或 `both` |
+| `memory_recall_timeout_seconds` | `6.5` | 记忆检索超时秒数（覆盖 `memory_companion` 内部 Embedding+Rerank 预算） |
 | `sync_replies_to_companions` | `true` | 将心流主动回复双向写回陪伴与记忆插件 |
 | `quiet_hours_mode` | `raise_threshold` | 深夜静默策略（默认 `02:00-08:00`，`off` / `raise_threshold` / `mute`） |
 | `whitelist_enabled` | `false` | 启用群聊白名单（支持实时热生效） |

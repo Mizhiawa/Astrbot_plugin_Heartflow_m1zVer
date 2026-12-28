@@ -449,11 +449,16 @@ class HeartflowPlugin(star.Star):
         self.enable_memory_companion_recall = bool(
             self.config.get("enable_memory_companion_recall", True)
         )
+        self.memory_recall_stage = str(
+            self.config.get("memory_recall_stage", "reply_only") or "reply_only"
+        ).strip().lower()
+        if self.memory_recall_stage not in {"reply_only", "both"}:
+            self.memory_recall_stage = "reply_only"
         self.memory_recall_max_chars = _get_number_config(
             self.config, "memory_recall_max_chars", 700, 200, 1500, integer=True
         )
         self.memory_recall_timeout_seconds = _get_number_config(
-            self.config, "memory_recall_timeout_seconds", 1.8, 0.3, 5.0
+            self.config, "memory_recall_timeout_seconds", 6.5, 0.5, 15.0
         )
         self.sync_replies_to_companions = bool(
             self.config.get("sync_replies_to_companions", True)
@@ -1797,11 +1802,17 @@ class HeartflowPlugin(star.Star):
             if trigger is not LookTrigger.ADDRESSED:
                 self._advance_read_watermark(umo, max_unread_ts)
 
-        # 锁外收集陪伴群观察（气氛/黑话释义/片段记忆）、口吻风格与长期记忆上下文（带短超时，绝不拖慢）
+        # 锁外收集陪伴群观察（气氛/黑话释义/片段记忆）与口吻风格
+        # 长期记忆默认在“小模型判定要回复并锁定焦点后”再按焦点精准召回（memory_recall_stage="reply_only"），
+        # 避免 75% 不回复的看群轮次空跑向量/重排检索；设为 "both" 时才在评估前也召回。
         group_obs_hint = self._bridge.get_group_observation_hint(group_id)
         voice_style = self._bridge.get_conversation_voice_style()
         memory_context = ""
-        if self.enable_memory_companion_recall and self.enable_companion_bridge:
+        if (
+            self.enable_memory_companion_recall
+            and self.enable_companion_bridge
+            and self.memory_recall_stage == "both"
+        ):
             query_msg = next(
                 (m for m in reversed(unread) if self._is_safe_focus(m)),
                 unread[-1],
@@ -1813,6 +1824,7 @@ class HeartflowPlugin(star.Star):
             )
             memory_context = await self._bridge.compose_group_memory_context(
                 umo=umo,
+                group_id=group_id,
                 query=memory_query or query_msg.content,
                 focus_sender_id=query_msg.sender_id,
                 focus_sender_name=query_msg.sender_name,
@@ -1898,6 +1910,30 @@ class HeartflowPlugin(star.Star):
                 return
             trigger_time = time.time()
             state.last_trigger_time = trigger_time
+
+        # 在真正决定发言并锁定焦点之后，按焦点内容精准召回本群长期记忆喂给主模型
+        if (
+            self.enable_memory_companion_recall
+            and self.enable_companion_bridge
+            and not memory_context
+            and self.memory_recall_stage == "reply_only"
+        ):
+            focus_query_parts = [
+                f"{m.sender_name}: {_safe_str(m.content, 160)}"
+                for _idx, m in focus_pairs
+            ]
+            if judge_result.topic_summary:
+                focus_query_parts.append(judge_result.topic_summary)
+            memory_context = await self._bridge.compose_group_memory_context(
+                umo=umo,
+                group_id=group_id,
+                query="；".join(focus_query_parts) or primary_focus.content,
+                focus_sender_id=primary_focus.sender_id,
+                focus_sender_name=primary_focus.sender_name,
+                bot_id=self_id_snapshot,
+                max_chars=self.memory_recall_max_chars,
+                timeout_seconds=self.memory_recall_timeout_seconds,
+            )
 
         # 调用主模型生成自然多气泡回复
         planned_replies = await self._generate_proactive_replies(
@@ -3076,7 +3112,8 @@ class HeartflowPlugin(star.Star):
 - 长期记忆 (memory_companion): {"✅ 已连接" if bridge_info["memory_companion_connected"] else "⚪ 未检测到（独立运行）"}
 - 识别名称/唤醒词: {"、".join(bot_names[:6]) if bot_names else "未配置"}
 - 图片视觉命中: 观察 {bstats["image_obs"]} / 等待 {bstats["image_wait"]} / 缓存 {bstats["image_cache"]} / 按需 {bstats["image_on_demand"]}
-- 记忆召回: 命中 {bstats["memory_hits"]} / 超时 {bstats["memory_timeouts"]} | 写回同步: 陪伴 {bstats["sync_companion"]} / 记忆 {bstats["sync_memory"]} | 唤醒防撞礼让: {bstats["wakeup_yields"]}次
+- 记忆召回({self.memory_recall_stage}, 超时{self.memory_recall_timeout_seconds:g}s): 命中 {bstats["memory_hits"]} / 无相关 {bstats["memory_empty"]} / 超时 {bstats["memory_timeouts"]} / 熔断跳过 {bstats["memory_circuit_skips"]}{f'（最近: {bstats["memory_last_status"]}）' if bstats["memory_last_status"] else ""}
+- 写回同步: 陪伴 {bstats["sync_companion"]} / 记忆 {bstats["sync_memory"]} | 唤醒防撞礼让: {bstats["wakeup_yields"]}次
 
 ⚙️ **核心参数**
 - 看群节奏: 每 {self.look_interval_seconds}s 或攒满 {unread_threshold_info}（防抖 {self.look_debounce_seconds}s）

@@ -258,13 +258,20 @@
     "description": "启用长期记忆插件群聊召回",
     "type": "bool",
     "default": true,
-    "hint": "评估与生成回复前，通过 memory_companion 严格按 scope=group 召回本群长期记忆参考（绝不泄露私聊记忆）"
+    "hint": "通过 memory_companion 严格按 scope=group 召回本群长期记忆参考（绝不泄露私聊记忆）"
+  },
+  "memory_recall_stage": {
+    "description": "长期记忆召回时机",
+    "type": "string",
+    "default": "reply_only",
+    "options": ["reply_only", "both"],
+    "hint": "reply_only=仅在小模型决定回复并锁定焦点后召回给主模型（推荐，省去~75%无效向量/重排查询且更精准）；both=评估前与回复阶段共用一次召回"
   },
   "memory_recall_max_chars": {
     "description": "记忆参考最大字符预算",
     "type": "int",
     "default": 700,
-    "hint": "注入判断模型和主模型的长期记忆参考上限",
+    "hint": "注入长期记忆参考的字符上限",
     "slider": {
       "min": 200,
       "max": 1500,
@@ -274,12 +281,12 @@
   "memory_recall_timeout_seconds": {
     "description": "记忆检索超时（秒）",
     "type": "float",
-    "default": 1.8,
-    "hint": "超时则跳过记忆参考，绝不阻塞群聊回复",
+    "default": 6.5,
+    "hint": "建议 ≥6.5s 以覆盖 memory_companion 内部的 Embedding(默认5s) + Rerank(默认1.2s) 检索及降级窗口；连续超时 3 次将自动熔断冷却 5 分钟避免拖慢回复",
     "slider": {
-      "min": 0.3,
-      "max": 5.0,
-      "step": 0.3
+      "min": 0.5,
+      "max": 15.0,
+      "step": 0.5
     }
   },
   "sync_replies_to_companions": {

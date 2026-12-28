@@ -944,16 +944,17 @@ class HeartflowCompanionAndImageBridgeTests(unittest.IsolatedAsyncioTestCase):
             # 1. 纯图通过陪伴插件观察摘要升级为可评估消息，进入小模型
             self.assertEqual(len(judge_prompts), 1)
             self.assertIn("一只橘猫趴在机械键盘上打哈欠", judge_prompts[0]["prompt"])
-            self.assertIn("大橘", judge_prompts[0]["prompt"])
 
-            # 2. 主模型先尝试携带原图，报错后自动降级为纯文本重试成功
+            # 2. 主模型先尝试携带原图，报错后自动降级为纯文本重试成功，且已注入精准召回的群记忆
             self.assertEqual(len(main_calls), 2)
             self.assertEqual(main_calls[0]["image_urls"], ["https://example.com/cat.jpg"])
             self.assertEqual(main_calls[1]["image_urls"], [])
+            self.assertIn("大橘", main_calls[0]["prompt"])
 
-            # 3. 记忆插件严格以 scope="group" 召回
+            # 3. 记忆插件严格以 scope="group" + 显式 group_id="10001" 召回
             self.assertEqual(len(fake_mc_bridge.compose_calls), 1)
             self.assertEqual(fake_mc_bridge.compose_calls[0]["session_context"]["scope"], "group")
+            self.assertEqual(fake_mc_bridge.compose_calls[0]["session_context"]["group_id"], "10001")
 
             # 4. 回复成功发送并双向写回陪伴插件与记忆插件
             self.assertEqual(len(ctx.sent_messages), 1)
@@ -961,6 +962,85 @@ class HeartflowCompanionAndImageBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(fake_mc_bridge.visible_turns), 1)
             self.assertEqual(fake_mc_bridge.visible_turns[0]["scope"], "group")
             self.assertEqual(plugin._bridge.stats.image_hits_observation, 1)
+            self.assertEqual(plugin._bridge.stats.memory_recall_hits, 1)
+        finally:
+            await plugin.terminate()
+
+    async def test_memory_recall_skips_when_judge_rejects_and_circuit_breaks_timeouts(self):
+        class SlowOrEmptyMemoryBridge:
+            def __init__(self):
+                self.calls = 0
+                self.mode = "timeout"
+
+            async def compose_context(self, **kwargs):
+                del kwargs
+                self.calls += 1
+                if self.mode == "timeout":
+                    await asyncio.sleep(0.2)
+                    return "late"
+                if self.mode == "empty":
+                    return ""
+                return "[群聊记忆] 命中"
+
+        class RejectJudge(heartflow.Provider):
+            async def text_chat(self, **_kwargs):
+                return _Response(
+                    '{"relevance":2,"willingness":2,"social":2,"timing":2,"continuity":2}'
+                )
+
+        mc_bridge = SlowOrEmptyMemoryBridge()
+        mc_plugin = types.SimpleNamespace(memory_companion=mc_bridge)
+        ctx = _Context(
+            judge_provider=RejectJudge(),
+            stars=[_make_star_meta("astrbot_plugin_memory_companion", mc_plugin)],
+        )
+        plugin = heartflow.HeartflowPlugin(ctx, _config())
+        try:
+            umo = "伊地知虹夏:GroupMessage:10001"
+            # 1. 默认 reply_only 模式：小模型判定不回复时，完全不调用记忆检索
+            await plugin.on_group_message(_Event("随便水水", umo=umo, sender_id="u1"))
+            await plugin._run_look_cycle(umo)
+            self.assertEqual(mc_bridge.calls, 0)
+
+            # 2. 连续 3 次超时后触发熔断，第 4 次直接跳过不等待
+            for _ in range(3):
+                res = await plugin._bridge.compose_group_memory_context(
+                    umo=umo,
+                    group_id="10001",
+                    query="测试超时",
+                    timeout_seconds=0.05,
+                )
+                self.assertEqual(res, "")
+            self.assertEqual(plugin._bridge.stats.memory_recall_timeouts, 3)
+            self.assertEqual(mc_bridge.calls, 3)
+
+            res4 = await plugin._bridge.compose_group_memory_context(
+                umo=umo,
+                group_id="10001",
+                query="熔断期间应跳过",
+                timeout_seconds=0.5,
+            )
+            self.assertEqual(res4, "")
+            self.assertEqual(mc_bridge.calls, 3)
+            self.assertEqual(plugin._bridge.stats.memory_recall_circuit_skips, 1)
+
+            # 3. 刷新缓存重置熔断后，空结果与正常命中均正确计数
+            plugin._bridge.invalidate_cache()
+            mc_bridge.mode = "empty"
+            self.assertEqual(
+                await plugin._bridge.compose_group_memory_context(
+                    umo=umo, group_id="10001", query="空结果", timeout_seconds=1.0
+                ),
+                "",
+            )
+            self.assertEqual(plugin._bridge.stats.memory_recall_empty, 1)
+
+            mc_bridge.mode = "hit"
+            hit_text = await plugin._bridge.compose_group_memory_context(
+                umo=umo, group_id="10001", query="正常命中", timeout_seconds=1.0
+            )
+            self.assertIn("命中", hit_text)
+            self.assertEqual(plugin._bridge.stats.memory_recall_hits, 1)
         finally:
             await plugin.terminate()
 

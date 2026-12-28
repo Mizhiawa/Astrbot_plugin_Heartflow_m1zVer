@@ -92,7 +92,12 @@ class BridgeDiagnostics:
     image_hits_cache: int = 0
     image_hits_on_demand: int = 0
     memory_recall_hits: int = 0
+    memory_recall_empty: int = 0
     memory_recall_timeouts: int = 0
+    memory_recall_errors: int = 0
+    memory_recall_circuit_skips: int = 0
+    memory_last_latency_ms: int = 0
+    memory_last_status: str = ""
     reply_syncs_companion: int = 0
     reply_syncs_memory: int = 0
     wakeup_yields: int = 0
@@ -103,6 +108,8 @@ class CompanionBridge:
     """运行期发现并安全复用 private_companion 与 memory_companion 能力。"""
 
     _DISCOVERY_TTL = 20.0
+    _MEMORY_CIRCUIT_THRESHOLD = 3
+    _MEMORY_CIRCUIT_COOLDOWN_SECONDS = 300.0
 
     def __init__(self, context: Any, *, enabled: bool = True) -> None:
         self.context = context
@@ -112,6 +119,9 @@ class CompanionBridge:
         self._mc_cache: Any | None = None
         self._mc_checked_at: float = 0.0
         self._vision_semaphore = asyncio.Semaphore(2)
+        self._memory_consecutive_timeouts: int = 0
+        self._memory_circuit_open_until: float = 0.0
+        self._memory_timeout_warned_at: float = 0.0
         self.stats = BridgeDiagnostics()
 
     def invalidate_cache(self) -> None:
@@ -119,6 +129,8 @@ class CompanionBridge:
         self._pc_checked_at = 0.0
         self._mc_cache = None
         self._mc_checked_at = 0.0
+        self._memory_consecutive_timeouts = 0
+        self._memory_circuit_open_until = 0.0
 
     # ------------------------------------------------------------------
     # 插件实例发现
@@ -235,7 +247,12 @@ class CompanionBridge:
                 "image_cache": self.stats.image_hits_cache,
                 "image_on_demand": self.stats.image_hits_on_demand,
                 "memory_hits": self.stats.memory_recall_hits,
+                "memory_empty": self.stats.memory_recall_empty,
                 "memory_timeouts": self.stats.memory_recall_timeouts,
+                "memory_errors": self.stats.memory_recall_errors,
+                "memory_circuit_skips": self.stats.memory_recall_circuit_skips,
+                "memory_last_latency_ms": self.stats.memory_last_latency_ms,
+                "memory_last_status": self.stats.memory_last_status,
                 "sync_companion": self.stats.reply_syncs_companion,
                 "sync_memory": self.stats.reply_syncs_memory,
                 "wakeup_yields": self.stats.wakeup_yields,
@@ -716,17 +733,47 @@ class CompanionBridge:
     # 5. MemoryCompanion 长期记忆检索（严守 group scope 隔离）
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _inspect_memory_retrieval_diag(bridge: Any) -> str:
+        """只读提取 memory_companion 内部检索路径与超时配置，辅助定位超时原因。"""
+        service = getattr(bridge, "_plugin", None)
+        if service is None:
+            return ""
+        parts: list[str] = []
+        path_info = getattr(service, "_last_retrieval_path_info", None)
+        if isinstance(path_info, dict):
+            path = _single_line(path_info.get("path"), 30)
+            reason = _single_line(path_info.get("reason"), 40)
+            emb_reason = _single_line(path_info.get("embedding_reason"), 50)
+            if path:
+                parts.append(f"path={path}")
+            if reason:
+                parts.append(f"reason={reason}")
+            if emb_reason and emb_reason != "disabled":
+                parts.append(f"emb={emb_reason}")
+        cfg = getattr(service, "config", None)
+        cfg_int = getattr(cfg, "int", None)
+        if callable(cfg_int):
+            try:
+                emb_ms = cfg_int("retrieval.embedding_timeout_ms", 5000)
+                rr_ms = cfg_int("retrieval.rerank_timeout_ms", 1200)
+                parts.append(f"mc_budget={emb_ms}+{rr_ms}ms")
+            except Exception:
+                pass
+        return ", ".join(parts)
+
     async def compose_group_memory_context(
         self,
         *,
         umo: str,
+        group_id: str = "",
         query: str,
         focus_sender_id: str = "",
         focus_sender_name: str = "",
         bot_id: str = "",
         max_chars: int = 700,
         top_k: int = 5,
-        timeout_seconds: float = 1.8,
+        timeout_seconds: float = 6.5,
     ) -> str:
         """从 memory_companion 召回当前群聊作用域可见的长期记忆参考。"""
         bridge = self.get_memory_bridge()
@@ -737,9 +784,19 @@ class CompanionBridge:
         if not clean_query or not umo:
             return ""
 
+        now_mono = time.monotonic()
+        if self._memory_circuit_open_until > now_mono:
+            self.stats.memory_recall_circuit_skips += 1
+            remaining = int(self._memory_circuit_open_until - now_mono)
+            self.stats.memory_last_status = f"熔断冷却中(剩{remaining}s)"
+            return ""
+
+        clean_gid = _single_line(group_id, 80) or extract_group_id_from_umo(umo)
+        effective_timeout = max(0.05, min(15.0, float(timeout_seconds)))
         session_context = {
             "session_id": umo,
             "scope": "group",
+            "group_id": clean_gid,
             "platform": extract_platform_from_umo(umo),
             "user_id": _single_line(focus_sender_id, 80),
             "user_name": _single_line(focus_sender_name, 80),
@@ -751,6 +808,7 @@ class CompanionBridge:
                 "严禁在群聊透露任何私聊记忆或隐私。"
             ),
         }
+        started = time.monotonic()
         try:
             text = await asyncio.wait_for(
                 composer(
@@ -761,17 +819,53 @@ class CompanionBridge:
                     companion_bot_mood="",
                     companion_bot_energy=0.0,
                 ),
-                timeout=max(0.3, min(5.0, float(timeout_seconds))),
+                timeout=effective_timeout,
             )
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            self.stats.memory_last_latency_ms = elapsed_ms
+            self._memory_consecutive_timeouts = 0
+            self._memory_circuit_open_until = 0.0
+
             cleaned = str(text or "").strip()
             if cleaned:
                 self.stats.memory_recall_hits += 1
+                self.stats.memory_last_status = f"命中({elapsed_ms}ms, {len(cleaned)}字)"
+            else:
+                self.stats.memory_recall_empty += 1
+                self.stats.memory_last_status = f"无相关记忆({elapsed_ms}ms)"
             return cleaned[:max_chars]
         except asyncio.TimeoutError:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
             self.stats.memory_recall_timeouts += 1
-            logger.debug(f"MemoryCompanion 群聊记忆检索超时({timeout_seconds:.1f}s)，已跳过")
+            self.stats.memory_last_latency_ms = elapsed_ms
+            self._memory_consecutive_timeouts += 1
+            diag = self._inspect_memory_retrieval_diag(bridge)
+            self.stats.memory_last_status = f"超时({effective_timeout:g}s)"
+
+            if self._memory_consecutive_timeouts >= self._MEMORY_CIRCUIT_THRESHOLD:
+                self._memory_circuit_open_until = (
+                    time.monotonic() + self._MEMORY_CIRCUIT_COOLDOWN_SECONDS
+                )
+                self._memory_consecutive_timeouts = 0
+                logger.warning(
+                    f"MemoryCompanion 群聊记忆检索连续超时 {self._MEMORY_CIRCUIT_THRESHOLD} 次"
+                    f"（timeout={effective_timeout:g}s"
+                    f"{f', {diag}' if diag else ''}），"
+                    f"已自动熔断冷却 {int(self._MEMORY_CIRCUIT_COOLDOWN_SECONDS)}s；"
+                    "请检查 memory_companion 的 Embedding/Rerank 响应速度或调大 memory_recall_timeout_seconds。"
+                )
+            elif time.monotonic() - self._memory_timeout_warned_at >= 120.0:
+                self._memory_timeout_warned_at = time.monotonic()
+                logger.warning(
+                    f"MemoryCompanion 群聊记忆检索超时({effective_timeout:g}s"
+                    f"{f', {diag}' if diag else ''})，本次已跳过"
+                )
             return ""
         except Exception as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            self.stats.memory_recall_errors += 1
+            self.stats.memory_last_latency_ms = elapsed_ms
+            self.stats.memory_last_status = f"异常({_single_line(exc, 40)})"
             self.stats.last_error = f"memory_recall:{_single_line(exc, 80)}"
             logger.debug(f"MemoryCompanion 群聊记忆检索失败: {exc}")
             return ""
